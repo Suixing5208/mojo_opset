@@ -16,12 +16,16 @@ def _pool_pair(k0, k1, s0, s1):
 
 
 @triton.jit(do_not_specialize=['requests', 'blocks', 'chunks'])
-def _pool_kernel(K, S, C, M, O, P, I, requests, blocks, chunks,
+def _pool_kernel(K, S, C, M, O, P, I, TAIL, requests, blocks, chunks,
                  D: tl.constexpr, PAIRS: tl.constexpr, RING: tl.constexpr, GATHER: tl.constexpr):
     col = tl.arange(0, D)
     for job in range(tl.program_id(0), requests * chunks, tl.num_programs(0)):
-        r = job // chunks
-        first = (job % chunks) * PAIRS
+        if TAIL is not None:
+            r = job % requests
+            first = (job // requests) * PAIRS
+        else:
+            r = job // chunks
+            first = (job % chunks) * PAIRS
         block = tl.load(M + 4 * requests + r)
         used = tl.load(M + requests + r)
         if (block > 0) & (block < blocks) & (used > 2 * first):
@@ -50,14 +54,31 @@ def _pool_kernel(K, S, C, M, O, P, I, requests, blocks, chunks,
             k1 = tl.load(K + offset + D + ix, mask, 0.0)
             s1 = tl.load(S + offset + D + ix, mask, 0.0)
             tl.store(O + offset + D + ix, _pool_pair(k0, k1, s0, s1), mask)
+            if TAIL is not None:
+                if (odd == 0) & (used >= RING) & (used % (2 * PAIRS) == 0) & (first * 2 >= used - RING):
+                    buf = TAIL + (r * RING + 2 * first - (used - RING)) * (2 * D)
+                    sw = pairs[:, None] * (4 * D) + col[None, :]
+                    tl.store(buf + sw, k0)
+                    tl.store(buf + sw + D, s0)
+                    tl.store(buf + sw + 2 * D, k1)
+                    tl.store(buf + sw + 3 * D, s1)
 
 
 @triton.jit(do_not_specialize=['requests', 'blocks'])
-def _cache_update_kernel(K, S, C, M, requests, blocks, chunks: tl.constexpr,
-                         D: tl.constexpr, ROWS: tl.constexpr, RING: tl.constexpr):
+def _cache_update_kernel(K, S, C, M, TAIL, requests, blocks, chunks: tl.constexpr,
+                         D: tl.constexpr, ROWS: tl.constexpr, RING: tl.constexpr, SINGLE: tl.constexpr,
+                         PAIRS: tl.constexpr):
     col = tl.arange(0, D)
-    for job in range(tl.program_id(0), requests * chunks, tl.num_programs(0)):
+    end = tl.program_id(0) + 1 if SINGLE else requests * chunks
+    step = 1 if SINGLE else tl.num_programs(0)
+    for job in range(tl.program_id(0), end, step):
         r = job // chunks
+        if TAIL is not None:
+            # Prefetch a bounded tile independently of metadata. Only aligned,
+            # complete pairs may consume it; the other cases reload K and S.
+            flat = tl.arange(0, ROWS * 2 * D)
+            source = (r * RING + (job % chunks) * ROWS) * (2 * D)
+            staged = tl.load(TAIL + source + flat)
         block = tl.load(M + 4 * requests + r)
         used = tl.load(M + requests + r)
         start = tl.load(M + r)
@@ -71,17 +92,29 @@ def _cache_update_kernel(K, S, C, M, requests, blocks, chunks: tl.constexpr,
             page = C + block.to(tl.int64) * (RING * 2 * D)
             ix = row[:, None] * (2 * D) + col[None, :]
             dst = page + slot * (2 * D)
-            if (slot + ROWS <= RING) & (first + ROWS <= used):
+            count = tl.minimum(ROWS, used - first)
+            valid = (row < count)[:, None]
+            if not SINGLE:
+                k = tl.load(K + offset + src, valid, 0.0)
+                s = tl.load(S + offset + src, valid, 0.0)
+            packed: tl.constexpr = TAIL is not None
+            ready = False
+            if TAIL is not None:
+                ready = (start % 2 == 0) & (used >= RING) & (used % (2 * PAIRS) == 0) & (slot + ROWS <= RING)
+                if ready:
+                    tl.store(dst + flat, staged)
+            if packed and ready:
+                pass
+            elif SINGLE and (slot + ROWS <= RING) & (first + ROWS <= used):
                 k = tl.load(K + offset + src)
                 s = tl.load(S + offset + src)
                 tl.store(dst + ix, k)
                 tl.store(dst + D + ix, s)
             else:
                 # Split a wrapped transfer into two contiguous segments.
-                count = tl.minimum(ROWS, used - first)
-                valid = (row < count)[:, None]
-                k = tl.load(K + offset + src, valid, 0.0)
-                s = tl.load(S + offset + src, valid, 0.0)
+                if SINGLE:
+                    k = tl.load(K + offset + src, valid, 0.0)
+                    s = tl.load(S + offset + src, valid, 0.0)
                 before = tl.minimum(RING - slot, count)
                 mask = (row < before)[:, None]
                 tl.store(dst + ix, k, mask)
@@ -103,8 +136,13 @@ def compressor_from_projected_fwd(kv, scores, state_cache, metadata, out, max_qu
     gathered = prev_rows is not None
     pairs = min(4096 // width, triton.next_power_of_2(max(1, max_query_len // 2)))
     chunks = triton.cdiv(max_query_len, 2 * pairs)
+    # Stage complete pairs only when the input working set exceeds L2.
+    packed = None
+    if (not gathered and tokens * width * 8 > 128 * 1024**2 and max_query_len >= STATE_RING_ROWS
+            and 2 * pairs <= STATE_RING_ROWS and requests * 4 <= num_cores):
+        packed = kv.new_empty((requests, STATE_RING_ROWS, 2 * width))
     _pool_kernel[(min(requests * chunks, num_cores),)](
-        kv, scores, state_cache, metadata, out, prev_rows, prev_row_indices,
+        kv, scores, state_cache, metadata, out, prev_rows, prev_row_indices, packed,
         requests, blocks, chunks, width, pairs, STATE_RING_ROWS, gathered,
     )
     # Separate launches guarantee all history reads precede any ring overwrite.
@@ -115,7 +153,7 @@ def compressor_from_projected_fwd(kv, scores, state_cache, metadata, out, max_qu
                    triton.next_power_of_2(tail))
         chunks = triton.cdiv(tail, rows)
         _cache_update_kernel[(min(requests * chunks, num_cores),)](
-            kv, scores, state_cache, metadata, requests, blocks, chunks, width, rows, STATE_RING_ROWS,
-            multibuffer=rows * width <= 8192,
+            kv, scores, state_cache, metadata, packed, requests, blocks, chunks, width, rows, STATE_RING_ROWS,
+            requests * chunks <= num_cores, pairs, multibuffer=requests * chunks > num_cores,
         )
     return out
